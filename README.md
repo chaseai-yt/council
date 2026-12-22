@@ -95,7 +95,7 @@ Limits are set with each CLI's own switches, never by asking the guest to behave
 | | Read round (opinions, reviews) | Write round, standard setup (builds, own versions) | Write round, your own setup (opt-in) |
 |---|---|---|---|
 | **Files** | Reads the project. Cannot write. | Its file tools write only in the one folder it was given. | The same for its file tools; see below for its shell. |
-| **Your connectors and MCP servers** | Off. A reviewer has nothing it could send, post or change. | Off. | On, as if you had that tool open in another window. They act wherever they act. |
+| **Your connectors and MCP servers** | Off. A reviewer has nothing it could send, post or change. You can let Codex or Claude open originals through [exact reading actions you list](skills/council/references/connectors.md). | Off. | On, as if you had that tool open in another window. They act wherever they act. |
 | **Commits, pushes, publishing** | Never. | Never. | Never asked of a guest; those stay with your agent and what you authorized. |
 
 How hard the folder boundary is depends on the family and the setup, and each seat card says exactly what was verified live: [Claude](skills/council/seats/claude.md), [Codex](skills/council/seats/codex.md), [Gemini](skills/council/seats/gemini.md).

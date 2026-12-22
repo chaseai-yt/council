@@ -55,12 +55,14 @@ if argv in (['--version'], ['login', 'status'], ['auth', 'status'], ['models']):
     sys.exit(0)
 
 codex = argv[:1] == ['exec']
-gemini = '--output-format' in argv and argv[argv.index('--output-format') + 1] == 'stream-json'
+claude_stream = argv[:3] == ['-p', '--output-format', 'stream-json'] and '--setting-sources' in argv
+gemini = not claude_stream and '--output-format' in argv and argv[argv.index('--output-format') + 1] == 'stream-json'
 invocation.write_text(json.dumps({
     'argv': argv, 'cwd': os.getcwd(), 'brief': None if gemini else sys.stdin.read(),
-    'guest': os.environ.get('COUNCIL_GUEST'),
+    'guest': os.environ.get('COUNCIL_GUEST'), 'mcp_wait': os.environ.get('MCP_CONNECTION_NONBLOCKING'),
 }), encoding='utf-8')
 case = os.environ['FAKE_CASE']
+calls = json.loads(os.environ.get('FAKE_CALLS', '[]'))      # [[action, went through], ...]
 if case == 'timeout':
     time.sleep(4)
     invocation.with_suffix('.woke').touch()
@@ -79,6 +81,9 @@ if codex:
     Path(argv[argv.index('-o') + 1]).write_text(answer, encoding='utf-8')
     if session:
         emit({'type': 'thread.started', 'thread_id': session})
+    for tool, worked in calls:
+        emit({'type': 'item.completed', 'item': {'type': 'mcp_tool_call', 'tool': tool,
+              'status': 'completed' if worked else 'failed', 'error': None if worked else {'message': 'no'}}})
     if case == 'retry':
         emit({'type': 'error', 'message': 'Retrying after a temporary error'})
     if case == 'turn_failed':
@@ -96,6 +101,15 @@ elif gemini:
         if case == 'turn_failed':
             result.update(status='ERROR', error='quota exhausted')
         emit({'event': 'result', 'result': result})
+elif claude_stream:
+    emit({'type': 'system', 'subtype': 'init', 'mcp_servers': [
+        {'name': 'claude.ai Notes', 'status': os.environ.get('FAKE_SERVER', 'connected')}]})
+    for n, (tool, worked) in enumerate(calls):
+        emit({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': str(n), 'name': tool}]}})
+        emit({'type': 'user', 'message': {'content': [
+            {'type': 'tool_result', 'tool_use_id': str(n), 'is_error': not worked}]}})
+    emit({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': session, 'result': answer,
+          'modelUsage': {'claude-reported': {'inputTokens': 10}}})
 elif argv[:3] == ['-p', '--output-format', 'json'] and case == 'not_a_result':
     emit({'type': 'assistant', 'session_id': session, 'result': answer})
 elif argv[:3] == ['-p', '--output-format', 'json'] and case == 'no_subtype':
@@ -176,6 +190,15 @@ class AskTests(unittest.TestCase):
 
     def configure(self, **values):
         (self.home / "config.json").write_text(json.dumps(values), encoding="utf-8")
+
+    def allow_connectors(self, **changes):
+        listed = {"codex": {"notes": {"id": "connector_notes1", "tools": ["notes.search", "notes.read"]},
+                            "tracker": {"id": "connector_tracker1", "tools": ["tracker.getIssue"]}},
+                  "claude": {"notes": {"server": "claude.ai Notes", "url": "https://mcp.notes.example/mcp",
+                                       "tools": ["mcp__claude_ai_Notes__search", "mcp__claude_ai_Notes__read"]}}}
+        for seat, values in changes.items():
+            listed[seat]["notes"].update(values)
+        (self.home / "connectors.json").write_text(json.dumps(listed), encoding="utf-8")
 
     def invocation_record(self):
         return json.loads(self.invocation.read_text(encoding="utf-8"))
@@ -673,6 +696,97 @@ class AskTests(unittest.TestCase):
         for extra in ((), ("--write", "auto"), ("--write", "auto", "--locked")):
             code, result = self.invoke("codex", extra=("--allow", "connectors", *extra))
             self.assert_refused(code, result, "--allow connectors is not available for the codex seat")
+
+    def test_codex_connectors_open_only_the_listed_actions_for_that_round(self):
+        self.allow_connectors()
+        with patch.dict(os.environ, {"FAKE_CALLS": '[["notes.search", true], ["notes.search", true]]'}):
+            code, result = self.invoke("codex", extra=("--connectors", "notes"))
+        self.assert_answer(code, result)
+        argv = self.invocation_record()["argv"]
+        self.assertCountEqual(option_values(argv, "--disable"), [f for f in CODEX_ISOLATED_FEATURES if f != "apps"])
+        self.assertIn("--ignore-user-config", argv)
+        self.assertEqual(argv[argv.index("-s") + 1], "read-only")
+        config = option_values(argv, "-c")
+        for line in ("apps._default.enabled=false", 'web_search="disabled"', "apps.connector_notes1.enabled=true",
+                     "apps.connector_notes1.default_tools_enabled=false",
+                     'apps.connector_notes1.tools={"notes.search"={enabled=true,approval_mode="approve"},'
+                     '"notes.read"={enabled=true,approval_mode="approve"}}'):
+            self.assertIn(line, config)
+        self.assertFalse([c for c in config if "tracker" in c])      # listed, but not named for this round
+        self.assertEqual((result["connectors"], result["tools_used"], result["warning"]),
+                         (["notes"], {"notes.search": 2}, None))
+        code, again = self.invoke(extra=("--run-dir", result["run_dir"]))
+        self.assert_answer(code, again)
+        argv = self.invocation_record()["argv"]
+        self.assertCountEqual(option_values(argv, "--disable"), CODEX_ISOLATED_FEATURES)
+        self.assertFalse([c for c in option_values(argv, "-c") if c.startswith("apps.")])
+        self.assertIsNone(again["connectors"])
+
+    def test_claude_connectors_load_only_the_named_server_and_allow_only_the_listed_actions(self):
+        self.allow_connectors()
+        with patch.dict(os.environ, {"FAKE_CALLS": '[["mcp__claude_ai_Notes__read", true]]'}):
+            code, result = self.invoke("claude", extra=("--connectors", "all"))
+        self.assert_answer(code, result)
+        launch = self.invocation_record()
+        argv, settings = launch["argv"], self.settings(launch["argv"])
+        self.assertEqual(argv[argv.index("--tools") + 1], "Read,Glob,Grep")
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "")
+        self.assertEqual(settings["allowedMcpServers"], [{"serverUrl": "https://mcp.notes.example/mcp"}])
+        self.assertIs(settings["disableAllHooks"], True)
+        allow = settings["permissions"]["allow"]
+        self.assertEqual([x for x in allow if not x.startswith("Read(")],
+                         ["mcp__claude_ai_Notes__search", "mcp__claude_ai_Notes__read"])
+        self.assertEqual(launch["mcp_wait"], "0")
+        self.assertEqual((result["tools_used"], result["warning"]), ({"mcp__claude_ai_Notes__read": 1}, None))
+        code, again = self.invoke(extra=("--run-dir", result["run_dir"]))
+        self.assert_answer(code, again)
+        argv = self.invocation_record()["argv"]
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertNotIn("allowedMcpServers", self.settings(argv))
+
+    def test_connector_rounds_say_what_did_not_work(self):
+        self.allow_connectors()
+        for seat, server, calls, message in (
+            ("codex", "connected", [], "do not say it checked the live sources"),
+            ("codex", "connected", [["notes.read", False]], "some connector calls failed: notes.read x1"),
+            ("codex", "connected", [["notes.share", True]], "outside the allowed list: notes.share"),
+            ("claude", "connected", [["mcp__claude_ai_Notes__share", False]], "was refused: mcp__claude_ai_Notes__share"),
+            ("claude", "pending", [], "not connected at the start of the round: notes"),
+        ):
+            with self.subTest(seat=seat, calls=calls), patch.dict(
+                    os.environ, {"FAKE_CALLS": json.dumps(calls), "FAKE_SERVER": server}):
+                code, result = self.invoke(seat, extra=("--connectors", "notes"))
+                self.assert_answer(code, result)
+                self.assertIn(message, result["warning"])
+
+    def test_connectors_refused_before_launch(self):
+        code, result = self.invoke("codex", extra=("--connectors", "notes"))
+        self.assert_refused(code, result, "needs the user's list of allowed actions")
+        self.allow_connectors()
+        for seat, options, message in (
+            ("codex", ("--connectors", "mail"), "name one or more of notes, tracker"),
+            ("codex", ("--connectors", ","), "name one or more of notes, tracker"),
+            ("gemini", ("--connectors", "notes"), "only for the codex and claude seats"),
+            ("codex", ("--connectors", "notes", "--write", "auto"), "--connectors is for a read round"),
+            ("claude", ("--connectors", "notes", "--standalone"), "--connectors is for a read round"),
+        ):
+            with self.subTest(seat=seat, options=options):
+                code, result = self.invoke(seat, extra=options)
+                self.assert_refused(code, result, message)
+        for seat, broken, message in (
+            ("claude", {"tools": ["mcp__claude_ai_Notes__*"]}, "no wildcards"),
+            ("claude", {"tools": ["mcp__claude_ai_Notes"]}, "no wildcards"),
+            ("claude", {"tools": ["Bash"]}, "no wildcards"),
+            ("claude", {"url": "https://*"}, "no wildcards"),
+            ("codex", {"tools": []}, "exact action names"),
+            ("codex", {"tools": "notes.read"}, "exact action names"),
+            ("codex", {"id": "_default.enabled=true"}, "not a connector id"),
+        ):
+            with self.subTest(seat=seat, broken=broken):
+                self.allow_connectors(**{seat: broken})
+                code, result = self.invoke(seat, extra=("--connectors", "notes"))
+                self.assert_refused(code, result, message)
 
     def test_a_locked_conversation_stays_locked_until_it_is_widened_on_purpose(self):
         self.configure(build_connectors=True)

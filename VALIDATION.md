@@ -13,6 +13,23 @@ Two isolated installations used the existing CLI accounts on Windows 11. Both st
 
 The extracted scripts matched the first installation byte for byte. These were live Windows checks. The other platforms were not exercised with real accounts.
 
+## Read rounds with connectors, 2026-12-22
+
+All 161 tests passed locally on Linux, one skipped, no model calls. Four new Ask tests cover the arguments for each seat, a follow-up without the option, the warnings, and every refusal.
+
+Live checks on Linux with Codex CLI **0.179.0** and Claude Code **2.1.334**, using connectors for chat, meeting notes, documents and an issue tracker:
+
+| Check | Codex | Claude |
+|---|---|---|
+| Actions open with `--connectors all` | Exactly the 22 listed ones were visible | Only the named connectors loaded; their other actions were visible |
+| One read per connector | Worked | Worked |
+| Two unlisted actions that carry a read-only label | Not callable | Refused |
+| An unlisted write (a comment on an issue that does not exist) | Not tried | Refused |
+| Web search and page fetch | Search absent | Both absent |
+| A follow-up round without the option | No connectors | No connectors |
+
+Not checked: Windows and macOS, and connectors that a company policy restricts.
+
 ## Council Live update, 2026-12-14
 
 All 152 tests passed locally on Windows, including 71 runner, 49 Ask and 32 viewer tests. The challenge tests cover speaker labels, context limits, interleaved replies, public Loop findings, exclusion of private notes and later messages, preview integrity, single-use confirmation and delivery, the two advisory reply labels and isolation of the optional Windows Claude login.

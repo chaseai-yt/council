@@ -17,7 +17,9 @@ A run folder holds every round of one conversation:
 
 What a guest can do is set with each CLI's own switches, never by asking it:
   - A read round (no --write) can read and cannot write. It runs without the user's connectors
-    and MCP servers, so it has nothing it could send, post or change.
+    and MCP servers, so it has nothing it could send, post or change. The one exception is
+    --connectors (codex and claude): it opens the reading actions listed in
+    seats/<seat>-connectors.json and nothing else.
   - A write round (--write <folder>) writes only in that folder, in one of three setups:
       standard (the default)  the tools a build needs, but none of the user's connectors
       own                     the user's own setup for that tool, connectors included; only when
@@ -242,6 +244,77 @@ def codex_project_config(cwd):
     return None
 
 
+def connector_list(seat, names):
+    """The allowlist behind --connectors: {name: {..., "tools": [...]}} for the names asked for.
+
+    The user keeps the list by hand. A connector's own "read only" label is not proof: some put it on
+    an action that shares a document with other people. Anything unclear in the file stops the round.
+    """
+    path = council_home() / "connectors.json"
+    help_ = "see references/connectors.md"
+    if not path.is_file():
+        raise Fail(f"--connectors needs the user's list of allowed actions in {path}; {help_}")
+    data = load_json(path)
+    known = data.get(seat) if isinstance(data, dict) else None
+    if not isinstance(known, dict) or not known:
+        raise Fail(f"{path} lists no connectors for the {seat} seat; {help_}")
+    asked = [x.strip().lower() for x in names.split(",") if x.strip()]
+    if asked == ["all"]:
+        asked = list(known)
+    unknown = [x for x in asked if x not in known]
+    if unknown or not asked:
+        raise Fail(f"--connectors {names}: name one or more of {', '.join(known)} (comma-separated), or all")
+    # An exact name only: a wildcard or a bare server name would open a whole connector, and a stray
+    # character in an id would end up in another setting.
+    action = r"mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_-]+" if seat == "claude" else r"[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*"
+    chosen = {}
+    for name in dict.fromkeys(asked):
+        c = known[name]
+        tools = c.get("tools") if isinstance(c, dict) else None
+        if not isinstance(tools, list) or not tools or not all(
+                isinstance(t, str) and re.fullmatch(action, t) for t in tools):
+            raise Fail(f"{path}: {seat}.{name}.tools must list exact action names, no wildcards; {help_}")
+        if seat == "codex" and not re.fullmatch(r"[A-Za-z0-9_-]+", str(c.get("id") or "")):
+            raise Fail(f"{path}: {seat}.{name}.id is missing or not a connector id; {help_}")
+        if seat == "claude" and (not re.fullmatch(r"https?://[^\s*]+", str(c.get("url") or "")) or not c.get("server")):
+            raise Fail(f"{path}: {seat}.{name} needs the exact server name and url, no wildcards; {help_}")
+        chosen[name] = c
+    return chosen
+
+
+def connector_warning(chosen, calls, call_errors):
+    """What the host must know about a round with --connectors, or None."""
+    allowed = {t for c in chosen.values() for t in c["tools"]}
+    outside = sorted(set(calls) - allowed)
+    if outside:
+        return f"the guest called connector actions outside the allowed list: {', '.join(outside)}"
+    said = []
+    failed = [f"{k} x{v}" for k, v in call_errors.items() if k in allowed]
+    refused = sorted(set(call_errors) - allowed)
+    if failed:
+        said.append("some connector calls failed: " + ", ".join(failed))
+    if refused:
+        said.append("the guest tried actions outside the allowed list and was refused: " + ", ".join(refused))
+    if not calls:
+        said.append("connectors were on but no call went through; do not say it checked the live sources")
+    return "; ".join(said) or None
+
+
+def codex_connector_args(chosen):
+    """Every app off, then only the listed actions of the chosen ones on.
+
+    `tools` goes in as one table: `-c` splits a key on every dot, and action names have dots in them.
+    Web search is off, so text planted in a message or page cannot make the guest carry what it read
+    out through a search.
+    """
+    args = ["-c", "apps._default.enabled=false", "-c", 'web_search="disabled"']
+    for c in chosen.values():
+        tools = ",".join(f'{toml(t)}={{enabled=true,approval_mode="approve"}}' for t in c["tools"])
+        args += ["-c", f"apps.{c['id']}.enabled=true", "-c", f"apps.{c['id']}.default_tools_enabled=false",
+                 "-c", f"apps.{c['id']}.tools={{{tools}}}"]
+    return args
+
+
 def codex_round(a, meta, n, files):
     cfg = codex_user_config()
     model = a.model or meta.get("model") or cfg.get("model")
@@ -266,13 +339,20 @@ def codex_round(a, meta, n, files):
         # live on 0.169.0: with these switches its tool list shows none of them.
         cmd += ["--ignore-user-config", "--ignore-rules"]
         for feature in ("apps", "plugins", "hooks", "multi_agent", "computer_use", "browser_use"):
+            if feature == "apps" and a.connector_list:
+                continue
             cmd += ["--disable", feature]
+        if a.connector_list:
+            cmd += codex_connector_args(a.connector_list)
         if cfg.get("service_tier"):
             cmd += ["-c", f"service_tier={toml(cfg['service_tier'])}"]
         win = (cfg.get("windows") or {}).get("sandbox") if isinstance(cfg.get("windows"), dict) else None
         if WINDOWS and win:
             cmd += ["-c", f"windows.sandbox={toml(win)}"]
         note = "user's Codex config ignored; connectors, plugins, MCP servers and hooks off"
+        if a.connector_list:
+            note = (f"user's Codex config ignored; only the listed actions of {', '.join(a.connector_list)} on; "
+                    "other connectors, web search, plugins, MCP servers and hooks off")
     elif setup == "standard":
         # A build with its tools but not the user's connectors: their model settings stay, while
         # apps, plugins, hooks, saved command rules and every MCP server are switched off.
@@ -309,6 +389,7 @@ def codex_round(a, meta, n, files):
     cmd += ["--json", "-o", str(files["answer"]), "-"]   # "-" = read the brief from standard input
     code, problem, secs = run(cmd, cwd, files["brief"], files["events"], files["stderr"], a.timeout)
     usage, new_session, completed, failed, turn_failed = None, None, False, None, None
+    calls, call_errors = {}, {}
     for d in json_lines(files["events"]):
         t = d.get("type")
         if t == "thread.started" and d.get("thread_id"):
@@ -319,13 +400,19 @@ def codex_round(a, meta, n, files):
             turn_failed = json.dumps(d)[:400]
         elif t == "error":
             failed = json.dumps(d)[:400]     # also sent for retries that later succeed
+        elif t == "item.completed" and (d.get("item") or {}).get("type") == "mcp_tool_call":
+            item = d["item"]
+            name = str(item.get("tool"))
+            bucket = call_errors if item.get("error") or item.get("status") == "failed" else calls
+            bucket[name] = bucket.get(name, 0) + 1
     if not problem and (turn_failed or not completed):
         why = turn_failed or failed
         problem = "codex did not finish its turn" + (f": {why}" if why else " (no turn.completed event)")
+    warning = connector_warning(a.connector_list, calls, call_errors) if a.connector_list else None
     return {"code": code, "problem": problem, "seconds": secs, "session_id": new_session, "usage": usage,
             "model": model, "effort": effort, "requested_model": model,
             "model_source": "requested (flag, saved choice or codex config.toml); codex does not report it",
-            "note": note}
+            "note": note, "warning": warning, "tools_used": calls or None}
 
 
 # ---------------------------------------------------------------- gemini (agy)
@@ -559,6 +646,38 @@ def claude_user_model():
     return (load_json(home / "settings.json", {}) or {}).get("model")
 
 
+def claude_connector_events(chosen, path, out):
+    """Read a stream-json round: note the connector calls in `out` and return the result event."""
+    res, calls, errors, ids, status = None, {}, {}, {}, {}
+    for d in json_lines(path):
+        t = d.get("type")
+        if t == "system" and d.get("subtype") == "init":
+            status = {x.get("name"): x.get("status") for x in d.get("mcp_servers") or [] if isinstance(x, dict)}
+        elif t == "result":
+            res = d
+        elif t in ("assistant", "user"):
+            content = (d.get("message") or {}).get("content")
+            for part in content if isinstance(content, list) else []:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "tool_use" and str(part.get("name")).startswith("mcp__"):
+                    ids[part.get("id")] = part["name"]
+                elif part.get("type") == "tool_result" and part.get("tool_use_id") in ids:
+                    name = ids[part["tool_use_id"]]
+                    if part.get("is_error"):
+                        errors[name] = errors.get(name, 0) + 1
+                    else:
+                        calls[name] = calls.get(name, 0) + 1
+    out["tools_used"] = calls or None         # the calls that went through; refused and failed ones are in the warning
+    down = [k for k, c in chosen.items() if status.get(c["server"]) != "connected"]
+    out["warning"] = "; ".join(filter(None, [
+        f"not connected at the start of the round: {', '.join(down)}" if down else None,
+        connector_warning(chosen, calls, errors)])) or None
+    out["note"] = (f"nothing of the user's loaded except the listed actions of {', '.join(chosen)}; "
+                   "other connectors, web tools and hooks off")
+    return res
+
+
 def claude_round(a, meta, n, files):
     prefix = seat_command("claude")
     read_dirs = list(dict.fromkeys([meta["cwd"]] + meta.get("read_dirs", []) + meta.get("write_dirs", []) + [fwd(meta["run_dir"])]))
@@ -566,6 +685,11 @@ def claude_round(a, meta, n, files):
     own = own_setup(a)
     tools = "Read,Glob,Grep,WebSearch,WebFetch"      # research is wanted; nothing here can write
     allow += ["WebSearch", "WebFetch"]
+    if a.connector_list:
+        # No web tools next to private sources: text planted in a message or page could otherwise make
+        # the guest carry what it read out through a search or a link.
+        tools = "Read,Glob,Grep"
+        allow = allow[:-2] + [t for c in a.connector_list.values() for t in c["tools"]]
     cwd = meta["cwd"]
     if a.write:
         w = claude_rule_path(a.write)
@@ -592,6 +716,17 @@ def claude_round(a, meta, n, files):
         # live on 2.1.332: no hook events, and a write outside the folder is denied.
         cmd = prefix + ["-p", "--output-format", "json", "--tools", tools, "--strict-mcp-config",
                         "--setting-sources", "", "--settings", str(settings), "--permission-mode", "dontAsk"]
+        if a.connector_list:
+            # The user's claude.ai connectors never load under --strict-mcp-config, so that switch goes and
+            # allowedMcpServers keeps every server but the chosen ones out (it matches by address; names do
+            # not match). Inside those, dontAsk denies each action that is not in `allow`. Checked live on
+            # 2.1.334: unlisted actions were refused, including ones labelled read-only.
+            settings.write_text(json.dumps({"permissions": {"allow": allow}, "disableAllHooks": True,
+                                            "allowedMcpServers": [{"serverUrl": c["url"]} for c in a.connector_list.values()]},
+                                           indent=1), encoding="utf-8")
+            cmd.remove("--strict-mcp-config")
+            cmd[cmd.index("--output-format") + 1] = "stream-json"      # shows which actions ran
+            cmd.append("--verbose")
     if model:
         cmd += ["--model", model]
     effort = a.effort or meta.get("effort")
@@ -600,6 +735,8 @@ def claude_round(a, meta, n, files):
     if meta.get("session_id"):
         cmd += ["--resume", meta["session_id"]]
     env = plan_runner.provider_env("claude", prefix, CONFIG, windows_claude_login=a.windows_claude_login)
+    if a.connector_list:
+        env = {**(env or os.environ), "MCP_CONNECTION_NONBLOCKING": "0"}     # wait until they are connected
     code, problem, secs = run(cmd, cwd, files["brief"], files["events"], files["stderr"], a.timeout,
                               child_env=env)
     out = {"code": code, "problem": problem, "seconds": secs, "session_id": None,
@@ -607,7 +744,9 @@ def claude_round(a, meta, n, files):
     res = None
     try:
         raw = files["events"].read_text(encoding="utf-8", errors="replace").strip()
-        if raw.startswith("{"):
+        if a.connector_list:
+            res = claude_connector_events(a.connector_list, files["events"], out)
+        elif raw.startswith("{"):
             res = json.loads(raw)
             res = res if res.get("type") == "result" else None
         elif raw.startswith("["):
@@ -770,6 +909,14 @@ def work(a):
         widening = [x for x in a.allow if x in ("shell", "project-writes", "images", "web")]
         if a.locked and widening:
             raise Fail(f"--locked and --allow {', '.join(widening)} are opposites; pass one")
+        a.connector_list = None
+        if a.connectors is not None:
+            if seat not in ("codex", "claude"):
+                raise Fail("--connectors works only for the codex and claude seats; gemini has no tested way to "
+                           "open single connector actions")
+            if a.write or a.standalone:
+                raise Fail("--connectors is for a read round; drop --write or --standalone")
+            a.connector_list = connector_list(seat, a.connectors)
         needs_write = [x for x in a.allow if x in ("shell", "images", "project-writes")]
         if needs_write and not a.write:
             raise Fail(f"--allow {', '.join(needs_write)} only makes sense in a write round; a read-only round "
@@ -890,7 +1037,8 @@ def work(a):
         entry = {"round": n, "when": datetime.now().isoformat(timespec="milliseconds"),
                  "mode": "write" if a.write else "read", "write_dir": fwd(a.write) if a.write else None,
                  "writable_area": r.get("writable_area") or (fwd(a.write) if a.write else None),
-                 "allow": a.allow, "ok": ok, "error": error, "warning": warning,
+                 "allow": a.allow, "connectors": list(a.connector_list or []) or None,
+                 "ok": ok, "error": error, "warning": warning,
                  "seconds": round(r.get("seconds") or 0, 1),
                  "model": r.get("model"), "model_source": r.get("model_source"), "usage": r.get("usage"),
                  "tools_used": r.get("tools_used"), "note": r.get("note"), "verdict": verdict,
@@ -916,6 +1064,7 @@ def work(a):
             "beyond_write_folder": ([x for x in a.allow if x in ("shell", "project-writes", "images")]
                                     + (["own-setup"] if own_setup(a) else [])) or None,
             "guest_setup": guest_setup(a),
+            "connectors": entry["connectors"], "tools_used": entry["tools_used"],
             "seconds": entry["seconds"], "usage": entry["usage"],
             "note": entry["note"], "warning": warning, "error": error,
             "room": meta["room"], "user_notes": None if a.standalone else (take_notes(meta["room"]) or None)}
@@ -1012,6 +1161,10 @@ def main(argv=None):
     ap.add_argument("--allow", action="append", default=[],
                     help="extra abilities, each needing the user's OK. "
                          "gemini: images, web, shell, project-writes. claude: shell. (repeatable)")
+    ap.add_argument("--connectors", metavar="NAMES",
+                    help="codex and claude read rounds only: let the guest read live sources through the user's "
+                         "connectors. Comma-separated names from ~/.council/connectors.json, or all. Only the actions "
+                         "listed there open, and web search goes off. Pass it on every round that needs it.")
     ap.add_argument("--host", choices=("claude", "codex", "gemini"),
                     help="the host. If no guest is named, use its saved choice or discover one.")
     ap.add_argument("--own", action="store_true",

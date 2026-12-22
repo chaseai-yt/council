@@ -15,7 +15,7 @@ Verified live on Windows 11 with codex-cli 0.169.0. Other platforms are covered 
 - **A project with its own Codex config (`.codex/config.toml`) is refused.** Codex loads that file separately and it may start MCP servers the script cannot switch off, so it stops before launch. Use another seat for that project.
 - **It can explore on its own.** It has a shell, and in read-only mode it can still run commands that only read: `git log`, `git diff`, searching, listing folders. A brief can say "look at the diff against main" and it will get the diff itself. Verified: a read-only round that was asked to create a file got "Access denied" from the system.
 
-There is no way to give a read round the user's connectors. A job that needs one is not a read-only job: make it a write round with the user's own setup.
+**Reading through connectors is a separate opt-in.** `--connectors <names>` opens only the exact actions the user listed; every other action and connector stays invisible to the guest, and web search goes off. See [../references/connectors.md](../references/connectors.md). A job that has to change something through a connector is not a read round: make it a write round with the user's own setup.
 
 ## Write rounds (`--write <folder>`)
 

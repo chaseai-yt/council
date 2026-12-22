@@ -28,6 +28,8 @@ The user's settings, hooks and connectors are not loaded. The guest runs with on
 
 It can list and search the project on its own, so a brief does not have to name every file. It has no shell in a read round, so paste the diff, git history and any command output it needs into the brief.
 
+**Reading through connectors is a separate opt-in.** `--connectors <names>` loads only the chosen claude.ai connectors and allows only the exact actions the user listed. The other actions of those connectors stay visible to the guest but are refused when called. The two web tools go off. See [../references/connectors.md](../references/connectors.md).
+
 ## Write rounds (`--write <folder>`)
 
 The result's `guest_setup` says which setup the round had:
