@@ -237,6 +237,18 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaises(runner.RunError):
                 runner.check_approval(record, self.plan, self.repo)
 
+    def test_ignore_blank_review_items(self):
+        review = runner.validate_review({**GOOD, "coverage": [" ", "docs/custom plan.md"],
+                                        "limitations": ["No tests run.", ""]})
+        self.assertEqual(review["coverage"], GOOD["coverage"])
+        self.assertEqual(review["limitations"], ["No tests run."])
+
+    def test_blank_review_items_cannot_satisfy_required_lists(self):
+        for changes in ({"coverage": [" "]}, {"verdict": "BLOCKED", "limitations": [""]},
+                        {"limitations": [None]}, {"coverage": "plan.md"}):
+            with self.subTest(changes=changes), self.assertRaises(runner.RunError):
+                runner.validate_review({**GOOD, **changes})
+
     def test_empty_findings_allowed_but_contradictory_approval_rejected(self):
         runner.validate_review(copy.deepcopy(GOOD))
         value = copy.deepcopy(GOOD)

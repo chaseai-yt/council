@@ -288,9 +288,11 @@ def validate_review(value) -> dict:
         raise RunError("Invalid review verdict.")
     if not isinstance(value["summary"], str) or not value["summary"].strip():
         raise RunError("Missing review summary.")
+    value = value.copy()
     for key in ("coverage", "limitations"):
-        if not isinstance(value[key], list) or any(not isinstance(x, str) or not x.strip() for x in value[key]):
+        if not isinstance(value[key], list) or any(not isinstance(x, str) for x in value[key]):
             raise RunError(f"Invalid {key} list.")
+        value[key] = [x for x in value[key] if x.strip()]
     if value["verdict"] != "BLOCKED" and not value["coverage"]:
         raise RunError("A completed review must identify what was inspected.")
     if not isinstance(value["findings"], list):
